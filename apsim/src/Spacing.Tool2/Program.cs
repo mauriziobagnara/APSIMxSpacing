@@ -34,6 +34,19 @@ using Newtonsoft.Json.Linq;
 // }
 // =============================================================================
 
+// v0.09.08: codici di uscita — 0 = simulazione riuscita; 2 = simulazione APSIM non riuscita
+// (dettagli in result.json); 3 = richiesta non valida o errore inatteso (messaggio su stderr).
+// In precedenza un input non valido produceva un'eccezione non gestita con stack trace.
+AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+{
+    var ex = e.ExceptionObject as Exception;
+    Console.Error.WriteLine($"ERRORE: {ex?.GetType().Name}: {ex?.Message}");
+    for (var inner = ex?.InnerException; inner != null; inner = inner.InnerException)
+        Console.Error.WriteLine($"  --> {inner.Message}");
+    Console.Error.Flush();
+    Environment.Exit(3);
+};
+
 var useMock      = args.Contains("--mock");
 var useCalib     = args.Contains("--calibrate");
 var requestPath  = GetArg(args, "--request",       null);
@@ -42,6 +55,7 @@ var extMetFile   = GetArg(args, "--met-file",      null);
 var obsFilePath  = GetArg(args, "--observations",  null);  // CSV con dati calibrazione
 var calibParams  = GetArg(args, "--calib-params",  null);  // JSON parametri (default: calibration_params.json)
 var resultPath   = GetArg(args, "--result",        null);  // optional JSON result file for rSpacing
+var runSpecPath  = GetArg(args, "--run-spec",      null);  // v0.09.07: run spec rSpacing (sezione Soil)
 var manifestPath = GetArg(args, "--manifest",      null);  // optional provenance manifest
 var requestDoc   = requestPath != null ? LoadRequestDocument(requestPath) : null;
 var requestBaseDirectory = requestPath == null
@@ -119,6 +133,27 @@ else
     var soilProfiles = (await dbClient.GetSoilProfilesAsync(cellId)).ToList();
     soil = soilProfiles.OrderByDescending(p => p.AreaFraction).First();
 }
+var soilSourceKind = requestDoc?["soil_profile"] is JObject ? "request" : (useMock ? "mock" : "api");
+
+// v0.09.07: la sezione Soil della run spec rSpacing (new_spacing_soil_spec) è tradotta in un
+// SoilProfile completo e, se presente, sostituisce il suolo della richiesta. Le altre sezioni
+// della run spec non sono ancora usate da Tool2 e sono segnalate.
+if (!string.IsNullOrWhiteSpace(runSpecPath))
+{
+    var runSpec = JObject.Parse(File.ReadAllText(Path.GetFullPath(runSpecPath)));
+    if (runSpec["Soil"] is JObject runSpecSoil)
+    {
+        soil = SoilFromRunSpec(runSpecSoil, cellId);
+        soilSourceKind = "run-spec";
+        Console.Error.WriteLine($"Suolo letto dalla run spec: {runSpecPath} (profilo {soil.ProfileId}, {soil.Layers.Count} strati).");
+    }
+    else
+        Console.Error.WriteLine($"AVVISO: la run spec {runSpecPath} non contiene la sezione Soil.");
+    var unused = new[] { "Rotation", "Cultivars", "Management", "ParameterValues", "Reports" }
+        .Where(k => runSpec[k] is JToken t && t.HasValues).ToList();
+    if (unused.Count > 0)
+        Console.Error.WriteLine($"AVVISO: sezioni della run spec non usate da Spacing.Tool2 (usare --request): {string.Join(", ", unused)}.");
+}
 
 var unit = new SimulationUnit
 {
@@ -159,6 +194,14 @@ else
         cellId,
         new DateOnly(unit.StartYear, 1, 1),
         new DateOnly(unit.EndYear, 12, 31));
+    if (useMock)
+    {
+        // v0.09.06: il meteo mock è sintetico e non dipende dalla località, ma la latitudine
+        // del file .met è usata da APSIM (fotoperiodo/lunghezza del giorno): si usano le
+        // coordinate della richiesta invece di quelle fisse della cella mock (45.45, 9.25).
+        weather.Lat = lat;
+        weather.Lon = lon;
+    }
     metPath = weatherAdapter.WriteMetFile(weather, unit.StartYear, unit.EndYear);
     Console.Error.WriteLine($"File meteo generato: {metPath}");
 }
@@ -243,11 +286,13 @@ if (useCalib)
 
     (calibratedParams, result, calibratedJsonPath, timeSeriesCsvPath, harvestCsvPath) =
         calibrator.Calibrate(unit, metPath, cropParams, yieldObs, laiObs);
+    ReportSoilDefaults(soilAdapter);
 }
 else
 {
     // Simulazione diretta senza calibrazione
     var apsimxPath = rotBuilder.BuildApsimxFile(unit, metPath);
+    ReportSoilDefaults(soilAdapter);
     result = runner.Run(unit, apsimxPath);
 }
 
@@ -272,11 +317,18 @@ var output = new
         longitude = lon,
         soil_profile_id = soil.ProfileId,
         soil_source = soil.DataSource,
+        soil_input = soilSourceKind,                         // v0.09.07: request | run-spec | mock | api
+        soil_initial_n_units = soil.InitialNUnits,
+        soil_defaults_applied = soilAdapter.DefaultsApplied, // parametri non forniti in input
         weather_file = Path.GetFullPath(metPath),
         start_year = unit.StartYear,
         end_year = unit.EndYear,
         rotation = rotation,
-        fixed_parameter_overrides = rotation.Crops.ToDictionary(c => c.CropName, c => c.ParameterOverrides)
+        // v0.09.10: una coltura può comparire più volte: chiave "Crop" se unica, "Crop#slot" altrimenti
+        fixed_parameter_overrides = rotation.Crops.Select((c, i) => (c, i)).ToDictionary(
+            x => rotation.Crops.Count(o => string.Equals(o.CropName, x.c.CropName, StringComparison.OrdinalIgnoreCase)) > 1
+                 ? $"{x.c.CropName}#{x.i + 1}" : x.c.CropName,
+            x => x.c.ParameterOverrides)
     },
     tradeoffs  = new
     {
@@ -309,6 +361,14 @@ if (string.IsNullOrWhiteSpace(resolvedManifestPath))
 var fullManifestPath = Path.GetFullPath(resolvedManifestPath);
 Directory.CreateDirectory(Path.GetDirectoryName(fullManifestPath)!);
 File.WriteAllText(fullManifestPath, outputJson);
+
+// v0.09.08: codice di uscita diverso da zero se la simulazione APSIM è fallita (fino alla
+// v0.09.07 l'uscita era sempre 0 e il fallimento compariva solo in result.json).
+if (!result.Success)
+{
+    Console.Error.WriteLine($"ERRORE: simulazione non riuscita: {result.ErrorMessage}");
+    Environment.ExitCode = 2;
+}
 
 // =============================================================================
 // Caricamento parametri di calibrazione da JSON esterno
@@ -345,7 +405,7 @@ static Dictionary<string, List<CalibrationParameter>> LoadCalibrationParamsFromJ
                      ?? new Dictionary<string, JsonElement>();
 
         var result = new Dictionary<string, List<CalibrationParameter>>();
-        var cropNamesInRotation = rotation.Crops.Select(c => c.CropName).ToHashSet();
+        var cropNamesInRotation = rotation.PlantNames().ToHashSet();   // v0.09.10
 
         foreach (var (cropName, cropEl) in rawMap)
         {
@@ -403,7 +463,7 @@ static Dictionary<string, List<CalibrationParameter>> BuildCalibrationParameters
 {
     var dict = new Dictionary<string, List<CalibrationParameter>>();
 
-    foreach (var crop in rotation.Crops)
+    foreach (var crop in rotation.PlantNames().Select(n => new { CropName = n }))   // v0.09.10
     {
         var parms = crop.CropName switch
         {
@@ -544,7 +604,7 @@ static List<ReferenceObservation> BuildMockYieldObservations(
     var years = Enumerable.Range(startYear + 1, Math.Max(1, endYear - startYear - 2))
                           .OrderBy(_ => rng.Next()).Take(5).OrderBy(y => y).ToList();
 
-    foreach (var crop in rotation.Crops)
+    foreach (var crop in rotation.PlantNames().Select(n => new { CropName = n }))   // v0.09.10
     {
         if (!expectedYields.TryGetValue(crop.CropName, out var stats)) continue;
         foreach (var year in years)
@@ -579,8 +639,19 @@ static CropRotation LoadRotationFromJson(JObject req)
     {
         var m = new ManagementPractice
         {
-            TillageType         = (string)(c.management?.tillage          ?? "conventional"),
-            NitrogenMineralKgHa = (double)(c.management?.nitrogen_mineral ?? 0.0),
+            // v0.09.06: accetta i nomi usati da rSpacing (tillage_type, nitrogen_mineral_kg_ha,
+            // nitrogen_organic_kg_ha) oltre ai nomi storici (tillage, nitrogen_mineral).
+            // Fino alla 0.09.05 i nomi rSpacing non venivano letti: dose di fondo sempre 0.
+            TillageType         = (string)(c.management?.tillage_type ?? c.management?.tillage ?? "conventional"),
+            NitrogenMineralKgHa = (double)(c.management?.nitrogen_mineral_kg_ha ?? c.management?.nitrogen_mineral ?? 0.0),
+            NitrogenOrganicKgHa = (double)(c.management?.nitrogen_organic_kg_ha ?? c.management?.nitrogen_organic ?? 0.0),
+            // v0.09.07: rappresentazione di lavorazione e apporto organico (null = AgronomicAssumptions)
+            OrganicResidueType           = (string)(c.management?.organic_residue_type ?? null),
+            OrganicCNRatio               = (double?)(c.management?.organic_cn_ratio ?? null),
+            TillageIncorporationFraction = (double?)(c.management?.tillage_incorporation_fraction ?? null),
+            TillageDepthMm               = (double?)(c.management?.tillage_depth_mm ?? null),
+            TillageCnReduction           = (double?)(c.management?.tillage_cn_reduction ?? null),
+            TillageCnRain                = (double?)(c.management?.tillage_cn_rain ?? null),
             SowingDensity       = (double)(c.management?.sowing_density   ?? 10.0),
             RowSpacing          = (double)(c.management?.row_spacing       ?? 750.0),
             SowingDepth         = (double)(c.management?.sowing_depth      ?? 30.0),
@@ -592,8 +663,39 @@ static CropRotation LoadRotationFromJson(JObject req)
             IrrigationTarget      = (double)(c.management?.irrigation_target    ?? 0.85),
             MaxIrrigationMm       = (double)(c.management?.max_irrigation_mm    ?? 40.0),
             IrrigationWindowStart = (string)(c.management?.irrigation_window_start ?? null),
-            IrrigationWindowEnd   = (string)(c.management?.irrigation_window_end   ?? null)
+            IrrigationWindowEnd   = (string)(c.management?.irrigation_window_end   ?? null),
+            // v0.09.09: tipo e profondità della dose di fondo
+            BasalFertiliserType    = (string)(c.management?.basal_fertiliser_type ?? "UreaN"),
+            BasalFertiliserDepthMm = (double)(c.management?.basal_fertiliser_depth_mm ?? 0.0),
+            // v0.09.10: semina a data fissa
+            FixedSowingDate        = (string)(c.management?.sowing_date ?? null)
         };
+        JToken cTok = c;
+        JToken mTok = cTok["management"];
+
+        // v0.09.10: condizioni di semina
+        if (mTok?["sowing_rule"] is JObject sr)
+            m.SowingRule = new SowingRule
+            {
+                MinEswMm       = sr["min_esw_mm"]?.Value<double?>() ?? 0,
+                EswDepthMm     = sr["esw_depth_mm"]?.Value<double?>() ?? 0,
+                MinRainMm      = sr["min_rain_mm"]?.Value<double?>() ?? 0,
+                RainDays       = sr["rain_days"]?.Value<int?>() ?? 3,
+                MinSoilTempC   = sr["min_soil_temp_c"]?.Value<double?>() ?? 0,
+                TempDays       = sr["temp_days"]?.Value<int?>() ?? 3,
+                SowAtWindowEnd = sr["sow_at_window_end"]?.Value<bool?>() ?? false
+            };
+
+        // v0.09.10: irrigazioni a calendario
+        if (mTok?["irrigation_schedule"] is JArray irrs)
+            m.IrrigationSchedule = irrs.OfType<JObject>().Select(ev => new IrrigationEvent
+            {
+                Trigger  = ev["trigger"]?.Value<string>() ?? "Date",
+                Days     = ev["days"]?.Value<int?>() ?? 0,
+                Date     = ev["date"]?.Value<string>(),
+                Stage    = ev["stage"]?.Value<string>(),
+                AmountMm = ev["amount_mm"]?.Value<double?>() ?? 0
+            }).ToList();
 
         // Fertilizzazione frazionata (lista opzionale)
         if (c.management?.split_fertiliser != null)
@@ -601,14 +703,59 @@ static CropRotation LoadRotationFromJson(JObject req)
             m.SplitFertiliser = new List<FertiliserApplication>();
             foreach (var sf in c.management.split_fertiliser)
             {
+                // v0.09.08: trigger, giorni e dose validati alla lettura della richiesta
+                var trigger = NormaliseFertiliserTrigger((string)(sf.trigger ?? "Sowing"), (string)c.name);
+                var das     = (int)   (sf.days_after_sowing ?? sf.days ?? 0);   // v0.09.10: days per DaysAfterPreviousHarvest
+                var amount  = (double)(sf.amount_kg_n_ha    ?? 0);
+                var depth   = (double)(sf.depth_mm          ?? 0.0);
+                if (das < 0 || amount < 0 || depth < 0)
+                    throw new InvalidDataException($"{(string)c.name}: split_fertiliser con days_after_sowing, amount_kg_n_ha o depth_mm negativi.");
                 m.SplitFertiliser.Add(new FertiliserApplication
                 {
-                    Trigger         = (string)(sf.trigger          ?? "Sowing"),
-                    DaysAfterSowing = (int)   (sf.days_after_sowing ?? 0),
-                    AmountKgNHa     = (double)(sf.amount_kg_n_ha    ?? 0),
-                    FertType        = (string)(sf.fert_type         ?? "UreaN")
+                    Trigger         = trigger,
+                    DaysAfterSowing = das,
+                    AmountKgNHa     = amount,
+                    FertType        = (string)(sf.fert_type         ?? "UreaN"),
+                    // v0.09.09: data (Date), stadio (Stage) e profondità
+                    Date            = (string)(sf.date  ?? null),
+                    Stage           = (string)(sf.stage ?? null),
+                    DepthMm         = depth
                 });
             }
+        }
+
+        // v0.09.09: apporti organici con trigger propri
+        if (c.management?.organic_applications != null)
+        {
+            m.OrganicApplications = new List<OrganicApplication>();
+            foreach (var oa in c.management.organic_applications)
+                m.OrganicApplications.Add(new OrganicApplication
+                {
+                    Trigger     = (string)(oa.trigger ?? "Sowing"),
+                    Days        = (int)(oa.days ?? 0),
+                    Date        = (string)(oa.date ?? null),
+                    AmountKgNHa = (double)(oa.amount_kg_n_ha ?? 0.0),
+                    ResidueType = (string)(oa.residue_type ?? null),
+                    CNRatio     = (double?)(oa.cn_ratio ?? null)
+                });
+        }
+
+        // v0.09.09: operazioni di lavorazione indipendenti dalla semina (lista vuota = nessuna)
+        if (c.management?.tillage_operations != null)
+        {
+            m.TillageOperations = new List<TillageOperation>();
+            foreach (var to in c.management.tillage_operations)
+                m.TillageOperations.Add(new TillageOperation
+                {
+                    Type                  = (string)(to.type ?? "conventional"),
+                    Trigger               = (string)(to.trigger ?? "Sowing"),
+                    Days                  = (int)(to.days ?? 0),
+                    Date                  = (string)(to.date ?? null),
+                    IncorporationFraction = (double?)(to.incorporation_fraction ?? null),
+                    DepthMm               = (double?)(to.depth_mm ?? null),
+                    CnReduction           = (double?)(to.cn_reduction ?? null),
+                    CnRain                = (double?)(to.cn_rain ?? null)
+                });
         }
 
         var rotationCrop = new RotationCrop
@@ -616,6 +763,42 @@ static CropRotation LoadRotationFromJson(JObject req)
             CropName   = (string)c.name,
             Management = m
         };
+        // v0.09.10: consociazione, coltura di copertura, poliennale, asportazione residui
+        if (cTok["intercrop"] is JArray ics)
+            rotationCrop.Intercrop = ics.OfType<JObject>().Select(ic =>
+            {
+                var member = new IntercropMember
+                {
+                    CropName      = ic["name"]?.Value<string>(),
+                    Cultivar      = ic["cultivar"]?.Value<string>(),
+                    SowingDensity = ic["sowing_density"]?.Value<double?>() ?? ic["density"]?.Value<double?>() ?? 10.0,
+                    SowingDepth   = ic["sowing_depth"]?.Value<double?>() ?? ic["depth_mm"]?.Value<double?>() ?? 30.0,
+                    RowSpacing    = ic["row_spacing"]?.Value<double?>() ?? ic["row_spacing_mm"]?.Value<double?>() ?? 750.0
+                };
+                if (ic["parameter_overrides"] is JObject po)
+                    foreach (var pr in po.Properties()) member.ParameterOverrides[pr.Name] = pr.Value.Value<double>();
+                return member;
+            }).ToList();
+        if (cTok["termination"] is JObject term)
+            rotationCrop.Termination = new CropTermination
+            {
+                Trigger = term["trigger"]?.Value<string>() ?? "Date",
+                Days    = term["days"]?.Value<int?>() ?? 0,
+                Date    = term["date"]?.Value<string>(),
+                Stage   = term["stage"]?.Value<string>()
+            };
+        if (cTok["perennial"] is JObject per)
+            rotationCrop.Perennial = new PerennialSpec
+            {
+                Years       = per["years"]?.Value<int?>() ?? 3,
+                HarvestDate = per["harvest_date"]?.Value<string>()
+            };
+        if (cTok["residue_removal"] is JObject rr)
+            rotationCrop.ResidueRemoval = new ResidueRemoval
+            {
+                Fraction = rr["fraction"]?.Value<double?>() ?? 0,
+                Method   = rr["method"]?.Value<string>() ?? "removal"
+            };
         JToken cropToken = c;
         var overrideToken = cropToken["parameter_overrides"] ?? cropToken["parameters"];
         if (overrideToken is JObject overrides)
@@ -632,13 +815,80 @@ static CropRotation LoadRotationFromJson(JObject req)
         crops.Add(rotationCrop);
     }
 
-    return new CropRotation
+    // v0.09.07: lavorazione e apporto organico sono simulati (AgronomicAssumptions): si
+    // riportano i parametri effettivi; un tipo di lavorazione non riconosciuto blocca il run.
+    foreach (var rc in crops)
+    {
+        var m = rc.Management;
+        var t = AgronomicAssumptions.ResolveTillage(m);
+        var org = m.NitrogenOrganicKgHa > 0
+            ? $"organico {m.NitrogenOrganicKgHa} kg N/ha come {m.OrganicResidueType ?? AgronomicAssumptions.DefaultOrganicResidueType} " +
+              $"(C:N {m.OrganicCNRatio ?? AgronomicAssumptions.DefaultOrganicCNRatio})"
+            : "nessun apporto organico";
+        var till = m.TillageOperations == null
+            ? $"lavorazione '{m.TillageType}' alla semina (incorporazione {t.IncorporationFraction:P0} a {t.DepthMm} mm, CN2 −{t.CnReduction} per {t.CnRain} mm)"
+            : $"{m.TillageOperations.Count} operazioni di lavorazione ({string.Join(", ", m.TillageOperations.Select(o => $"{o.Type} {o.Trigger} {o.Date}{(o.Date == null ? o.Days.ToString() : "")}"))})";
+        var extraOrg = m.OrganicApplications is { Count: > 0 } ? $"; {m.OrganicApplications.Count} apporti organici con trigger propri" : "";
+        Console.Error.WriteLine($"Gestione {rc.CropName}: {till}; {org}{extraOrg}.");
+        // v0.09.10
+        var extra = new List<string>();
+        if (m.FixedSowingDate != null) extra.Add($"semina fissa {m.FixedSowingDate}");
+        if (m.SowingRule?.IsActive == true) extra.Add($"regola di semina (ESW >= {m.SowingRule.MinEswMm} mm, pioggia >= {m.SowingRule.MinRainMm} mm/{m.SowingRule.RainDays} d, T suolo >= {m.SowingRule.MinSoilTempC} °C/{m.SowingRule.TempDays} d)");
+        if (m.IrrigationSchedule is { Count: > 0 }) extra.Add($"{m.IrrigationSchedule.Count} irrigazioni a calendario");
+        if (rc.Intercrop is { Count: > 0 }) extra.Add($"consociata con {string.Join(", ", rc.Intercrop.Select(i => i.CropName))}");
+        if (rc.Termination != null) extra.Add($"coltura di copertura terminata a {rc.Termination.Trigger} {rc.Termination.Date}{rc.Termination.Stage}{(rc.Termination.Date == null && rc.Termination.Stage == null ? rc.Termination.Days.ToString() : "")}");
+        if (rc.Perennial != null) extra.Add($"poliennale {rc.Perennial.Years} anni");
+        if (rc.ResidueRemoval != null) extra.Add($"residui: {rc.ResidueRemoval.Method} {rc.ResidueRemoval.Fraction:P0}");
+        if (extra.Count > 0) Console.Error.WriteLine($"  {rc.CropName}: {string.Join("; ", extra)}.");
+    }
+
+    // v0.09.09: residuo superficiale iniziale (default = valori fissi fino alla v0.09.08)
+    var residue = new InitialSurfaceResidue();
+    JToken residueToken = req["surface_residue"];
+    if (residueToken is JObject r)
+    {
+        residue.Name             = r["name"]?.Value<string>() ?? residue.Name;
+        residue.Type             = r["type"]?.Value<string>() ?? residue.Type;
+        residue.MassKgHa         = r["mass_kg_ha"]?.Value<double?>() ?? residue.MassKgHa;
+        residue.StandingFraction = r["standing_fraction"]?.Value<double?>() ?? residue.StandingFraction;
+        residue.CPRatio          = r["cp_ratio"]?.Value<double?>() ?? residue.CPRatio;
+        residue.CNRatio          = r["cn_ratio"]?.Value<double?>() ?? residue.CNRatio;
+        Console.Error.WriteLine($"Residuo superficiale iniziale: {residue.MassKgHa} kg/ha {residue.Type} ('{residue.Name}', C:N {residue.CNRatio}, in piedi {residue.StandingFraction:P0}).");
+    }
+
+    var rotation = new CropRotation
     {
         Id     = (string)(dynamicReq.id     ?? "tool2_custom"),
         Name   = (string)(dynamicReq.name   ?? "Rotazione personalizzata"),
         Crops  = crops,
-        Cycles = (int)(dynamicReq.cycles ?? 3)
+        Cycles = (int)(dynamicReq.cycles ?? 3),
+        // v0.09.08: soglie della sicurezza di rotazione (opzionali)
+        MaxCropDays = (int)(dynamicReq.rotation_safety?.max_crop_days ?? 400),
+        StallDays   = (int)(dynamicReq.rotation_safety?.stall_days ?? 150),
+        InitialResidue = residue
     };
+    // v0.09.10: variabili di output configurabili
+    if (req["report"] is JObject rep)
+    {
+        List<string> Strings(string key) => rep[key] is JArray a ? a.Select(x => x.Value<string>()).ToList() : new List<string>();
+        rotation.Report = new ReportSpec
+        {
+            HarvestVariables = Strings("harvest_variables"),
+            DailyVariables   = Strings("daily_variables"),
+            DailyExclude     = Strings("daily_exclude"),
+            DailyEvent       = rep["daily_event"]?.Value<string>()
+        };
+        Console.Error.WriteLine($"Report: {rotation.Report.HarvestVariables.Count} variabili di raccolta aggiunte, " +
+                                $"{rotation.Report.DailyVariables.Count} giornaliere aggiunte, {rotation.Report.DailyExclude.Count} escluse, " +
+                                $"evento giornaliero {rotation.Report.DailyEvent ?? "[Clock].EndOfDay"}.");
+    }
+    var repeated = crops.GroupBy(x => x.CropName, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).Select(g => g.Key).ToList();
+    if (repeated.Count > 0)
+        Console.Error.WriteLine($"Rotazione con colture ripetute ({string.Join(", ", repeated)}): ogni slot ha la propria gestione (v0.09.10).");
+    // v0.09.09: validazione completa della gestione (tipi APSIM, stadi, date, trigger) prima
+    // della simulazione: un errore produce il codice di uscita 3 con un messaggio esplicito.
+    RotationBuilder.Validate(rotation);
+    return rotation;
 }
 
 static CropRotation BuildRotationFromArgs(string[] args)
@@ -734,4 +984,90 @@ static string GetArg(string[] args, string key, string defaultVal)
 {
     var idx = Array.IndexOf(args, key);
     return idx >= 0 && idx + 1 < args.Length ? args[idx + 1] : defaultVal;
+}
+
+// ---- v0.09.07: suolo da run spec rSpacing e valori predefiniti ----
+
+static void ReportSoilDefaults(SoilAdapter adapter)
+{
+    if (adapter.DefaultsApplied.Count == 0)
+        Console.Error.WriteLine("Suolo: tutti i parametri provengono dall'input.");
+    else
+        Console.Error.WriteLine("AVVISO: parametri del suolo non forniti in input, completati con valori predefiniti: " +
+                                string.Join("; ", adapter.DefaultsApplied));
+}
+
+/// <summary>
+/// Traduce la sezione Soil di una run spec rSpacing (new_spacing_soil_spec, serializzata con
+/// jsonlite auto_unbox: un vettore di lunghezza 1 può essere uno scalare) in un SoilProfile.
+/// Thickness in mm; Carbon in %; NO3/NH4/Urea in kg N/ha (InitialNUnits = kgha).
+/// </summary>
+static string NormaliseFertiliserTrigger(string trigger, string crop)
+{
+    var t = (trigger ?? "").Trim();
+    if (t.Equals("Sowing", StringComparison.OrdinalIgnoreCase)) return "Sowing";
+    if (t.Equals("DaysAfterSowing", StringComparison.OrdinalIgnoreCase)) return "DaysAfterSowing";
+    if (t.Equals("Date", StringComparison.OrdinalIgnoreCase)) return "Date";     // v0.09.09
+    if (t.Equals("Stage", StringComparison.OrdinalIgnoreCase)) return "Stage";   // v0.09.09
+    if (t.Equals("DaysAfterPreviousHarvest", StringComparison.OrdinalIgnoreCase)) return "DaysAfterPreviousHarvest";   // v0.09.10
+    throw new InvalidDataException($"{crop}: trigger di fertilizzazione non supportato '{trigger}' (usare Sowing, DaysAfterSowing, Date, Stage o DaysAfterPreviousHarvest).");
+}
+
+static SoilProfile SoilFromRunSpec(JObject s, string cellId)
+{
+    double[] Vec(JToken t, string name, int n, bool required = true)
+    {
+        if (t == null || t.Type == JTokenType.Null)
+        {
+            if (required) throw new InvalidDataException($"run spec Soil.{name} mancante.");
+            return null;
+        }
+        var v = t is JArray a ? a.Select(x => x.Value<double>()).ToArray() : new[] { t.Value<double>() };
+        if (n > 0 && v.Length != n)
+            throw new InvalidDataException($"run spec Soil.{name}: {v.Length} valori per {n} strati.");
+        return v;
+    }
+
+    var thickness = Vec(s["Thickness"], "Thickness", 0);
+    int n = thickness.Length;
+    var bd = Vec(s["BD"], "BD", n);           var airDry = Vec(s["AirDry"], "AirDry", n);
+    var ll15 = Vec(s["LL15"], "LL15", n);     var dul = Vec(s["DUL"], "DUL", n);
+    var sat = Vec(s["SAT"], "SAT", n);        var ks = Vec(s["KS"], "KS", n);
+    var carbon = Vec(s["Carbon"], "Carbon", n);
+    var cn = Vec(s["SoilCNRatio"], "SoilCNRatio", n);
+    var ph = Vec(s["PH"], "PH", n);
+    var no3 = Vec(s["NO3"], "NO3", n);        var nh4 = Vec(s["NH4"], "NH4", n);
+    var urea = Vec(s["Urea"], "Urea", n, required: false);
+    var sw = Vec(s["InitialWater"], "InitialWater", n, required: false);
+
+    var profile = new SoilProfile
+    {
+        ProfileId = s["ProfileId"]?.Value<string>() ?? $"SOIL_{cellId}",
+        CellId = cellId,
+        SoilType = s["Metadata"]?["soil_type"]?.Value<string>() ?? "run spec",
+        DataSource = s["Metadata"]?["source"]?.Value<string>() ?? "rSpacing run spec",
+        InitialNUnits = "kgha"
+    };
+    double top = 0;
+    for (int i = 0; i < n; i++)
+    {
+        var bottom = top + thickness[i] / 10.0;   // mm → cm
+        profile.Layers.Add(new SoilLayer
+        {
+            DepthTop = top, DepthBottom = bottom,
+            BD = bd[i], AirDry = airDry[i], LL15 = ll15[i], DUL = dul[i], SAT = sat[i], KS = ks[i],
+            OC = carbon[i], SoilCNRatio = cn[i], PH = ph[i],
+            NO3 = no3[i], NH4 = nh4[i], Urea = urea?[i] ?? 0.0, SW = sw?[i]
+        });
+        top = bottom;
+    }
+    if (s["CropParameters"] is JObject crops)
+        foreach (var crop in crops.Properties())
+            profile.CropParameters[crop.Name] = new SoilCropParameters
+            {
+                LL = Vec(crop.Value["LL"], $"CropParameters.{crop.Name}.LL", n, required: false),
+                KL = Vec(crop.Value["KL"], $"CropParameters.{crop.Name}.KL", n, required: false),
+                XF = Vec(crop.Value["XF"], $"CropParameters.{crop.Name}.XF", n, required: false)
+            };
+    return profile;
 }

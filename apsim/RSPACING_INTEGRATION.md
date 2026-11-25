@@ -4,11 +4,19 @@
 
 ## Invocation
 
+Version: see `VERSION` (0.09.10). With the compiled DLL (what rSpacing uses):
+
 ```text
-dotnet run --project src/Spacing.Tool2 -- --config spacing.config.json --request request.json --mock --result output/result.json
+dotnet src/Spacing.Tool2/bin/Debug/net8.0/spacing-tool2.dll --config spacing.config.json --request request.json --result output/result.json
 ```
 
-The separator `--` before tool arguments is mandatory with `dotnet run`. Diagnostics use stderr. The only stdout payload is JSON.
+From the source, without a separate build:
+
+```text
+dotnet run --project src/Spacing.Tool2 -- --config spacing.config.json --request request.json --result output/result.json
+```
+
+The separator `--` before tool arguments is mandatory with `dotnet run`. `spacing.config.json` sets the folders for generated weather files (`TempWeatherDir`) and outputs (`OutputDir`); rSpacing workflows write their own copy with folders inside the workspace `runs/`. Diagnostics use stderr. The only stdout payload is JSON.
 
 ## Request fields
 
@@ -19,6 +27,90 @@ The separator `--` before tool arguments is mandatory with `dotnet run`. Diagnos
 - `soil_profile`: optional complete `SoilProfile`, including `layers`; when omitted the configured API/mock supplies soil.
 - `crops`: ordered crop rotation. Each crop may include `management` and numeric `parameter_overrides`.
 - `observations_file`, `calibration_parameters_file`, `result_file`, `manifest_file`.
+
+### `soil_profile` (v0.09.07)
+
+Layer fields: `DepthTop`, `DepthBottom` (cm), `BD`, `LL15`, `DUL`, `SAT`, `OC` (%), `PH`, `NO3`, `NH4`, plus the optional fields `SW`, `AirDry`, `KS` (mm/d), `SWCON`, `SoilCNRatio`, `FBiom`, `FInert`, `FOM` (kg/ha) and `Urea`.
+- Each optional field must be given for every layer or for none.
+- A missing field takes the historic Tool2 value, and stderr and `result.json` (`inputs.soil_defaults_applied`) list it.
+- `Sand`, `Silt` and `Clay` are informative only.
+
+Profile fields:
+- `InitialNUnits`: `"kgha"` (default since 0.09.07) or `"ppm"`. It applies to NO3, NH4 and Urea.
+- `CropParameters`: `{ "<Crop>": { "LL": [...], "KL": [...], "XF": [...] } }`. Without it, a crop uses LL = LL15, KL from 0.07 down to 0.04, and XF = 1.
+- `Water`: WaterBalance parameters `SummerDate`, `SummerU`, `SummerCona`, `WinterDate`, `WinterU`, `WinterCona`, `DiffusConst`, `DiffusSlope`, `Salb`, `CN2Bare`, `CNRed`, `CNCov`, and the Organic `FOMCNRatio`.
+
+Tool2 validates the profile before APSIM sees it: `AirDry <= LL15 <= DUL < SAT`, `SAT <= 1 - BD/2.65`, `SW` within `[AirDry, SAT]`, and each crop's `LL` within `[AirDry, DUL]`.
+
+### `--run-spec` (v0.09.07)
+
+The `Soil` section of an rSpacing run spec (`new_spacing_soil_spec` / `write_spacing_run_spec`) is translated into the soil profile and **replaces** `soil_profile`. Units: thickness in mm, NO3/NH4/Urea in kg/ha. The other run-spec sections (Rotation, Cultivars, Management, ParameterValues, Reports) are not used: Tool2 reports them on stderr.
+
+### `crops[].management` (v0.09.06–v0.09.07)
+
+- **Rotation:** crops are sown in list order, one at a time, at the first date of each crop's sowing window after the previous harvest. The sequence repeats for `cycles` cycles.
+- **Basal N:** `nitrogen_mineral_kg_ha` is the basal dose at sowing. It is added to `split_fertiliser` unless that list already holds a `Sowing` trigger.
+- **Tillage:** `tillage_type` is `conventional`, `minimum` or `no-till`. It is applied on the sowing day, before sowing. The defaults below can be overridden with `tillage_incorporation_fraction`, `tillage_depth_mm`, `tillage_cn_reduction` and `tillage_cn_rain`:
+  - conventional: 0.90 / 250 mm / CN2 −20 for 100 mm of rain;
+  - minimum: 0.50 / 120 mm / −10 for 75 mm;
+  - no-till: no operation.
+- **Organic N:** `nitrogen_organic_kg_ha` is applied before tillage on the sowing day as an APSIM surface residue, with mass = N × C:N / carbon fraction of the type. Defaults: `organic_residue_type` = `manure` (carbon fraction 0.08), `organic_cn_ratio` = 15. Since 0.09.09 any APSIM residue type is accepted.
+
+### Management events (v0.09.09)
+
+- **`surface_residue`** (top level, optional): `{ "name", "type", "mass_kg_ha", "cn_ratio", "standing_fraction", "cp_ratio" }`. It sets the residue present at the start of the simulation. The default is `wheat_stubble`, type `wheat`, 500 kg/ha, C:N 80.
+- **`split_fertiliser[]`**:
+  - `trigger` is one of `Sowing`, `DaysAfterSowing` (`days_after_sowing`), `Date` (`date`, `d-mmm`) or `Stage` (`stage`, an APSIM stage name of the crop);
+  - `depth_mm` sets the application depth;
+  - `fert_type` is any APSIM fertiliser type that contains N.
+
+  `amount_kg_n_ha` is always in kg N/ha: Tool2 applies `amount / N fraction` kg/ha of product. `Date` and `Stage` apply once per season, only with the crop in the field.
+- **Sowing dose:** `basal_fertiliser_type` (default `UreaN`) and `basal_fertiliser_depth_mm` (default 0).
+- **`organic_applications[]`**: `{ "trigger", "days", "date", "amount_kg_n_ha", "residue_type", "cn_ratio" }`. `nitrogen_organic_kg_ha` is added to the list unless the list already holds a `Sowing` entry.
+- **`tillage_operations[]`**: `{ "type", "trigger", "days", "date", "incorporation_fraction", "depth_mm", "cn_reduction", "cn_rain" }`. The list replaces the sowing-day `tillage_type`; an empty list means no tillage.
+- **Triggers** of organic inputs and tillage operations:
+  - `Sowing`;
+  - `DaysAfterSowing` (`days`);
+  - `Date` (`date`);
+  - `DaysAfterPreviousHarvest` (`days` after the previous crop ended, or after the start of the simulation for the first crop).
+- **Season:** an operation belongs to the crop it is listed under and can run from the end of the previous crop to the end of this crop. On the same day, organic inputs come before tillage. An operation, or a `Date`/`Stage` fertiliser application, not executed by the end of the crop is skipped with a warning in the APSIM summary.
+- **New daily column:** `FertMineralN_kgNha` holds the mineral N actually applied. `FertN_kgNha` holds the product amount.
+- **Validation:** fertiliser types, residue types and stage names are checked against the APSIM resources of the `Models.dll` in use. Errors give exit code 3.
+
+### Rotation options (v0.09.10)
+
+- **Repeated crops:** `crops` may contain the same crop more than once. Each entry is a slot with its own management, and all field management is done slot by slot by the `Rotation` manager. The harvest `Report` has a new column `RotationSlot`.
+- **`management.sowing_date`** (`d-mmm`): fixed sowing day, with no window and no conditions.
+- **`management.sowing_rule`**: `{ "min_esw_mm", "esw_depth_mm", "min_rain_mm", "rain_days", "min_soil_temp_c", "temp_days", "sow_at_window_end" }`, checked on each day of the sowing window. A value of 0 disables the criterion.
+- **`management.irrigation_schedule[]`**: `{ "amount_mm", "trigger", "date", "days", "stage" }`, with triggers `Date`, `DaysAfterSowing`, `Stage`, `Sowing` and `DaysAfterPreviousHarvest`. It can be combined with `auto_irrigate`.
+- **`split_fertiliser[].trigger`** also accepts `DaysAfterPreviousHarvest` (`days` or `days_after_sowing`). Fertiliser and irrigation with a `Date` trigger apply only while the crop is in the field.
+- **Per crop, outside `management`:**
+  - `intercrop[]`: `{ "name", "cultivar", "sowing_density", "sowing_depth", "row_spacing", "parameter_overrides" }`;
+  - `termination`: `{ "trigger": "Date" | "DaysAfterSowing" | "Stage", "date", "days", "stage" }`. The crop is a cover crop, ended without harvest (`EndReason = terminated`);
+  - `perennial`: `{ "years", "harvest_date" }`. The harvested organ is removed every year; the crop ends after `years` (`EndReason = perennial_end`);
+  - `residue_removal`: `{ "fraction", "method": "removal" | "burn" }`, applied when the slot ends. The daily output records it in `ResidueRemoved_kgha`.
+- **`report`** (top level): `{ "harvest_variables": [...], "daily_variables": [...], "daily_exclude": [...], "daily_event": "[Clock].EndOfDay" }`.
+- **Mean yields in `result.json`:** one mean per crop model, including intercropped crops. Rows with `terminated` or `perennial_end` are excluded.
+
+### Rotation safety and crop end (v0.09.08)
+
+Optional `rotation_safety`: `{ "max_crop_days": 400, "stall_days": 150 }`. `stall_days = 0` disables the stall check.
+
+Each crop end produces **one row** in the `Report` table, triggered by `[Rotation].Script.CropEnded`, with `HarvestedCrop`, `SowDate`, `ForcedEnd` and `EndReason`:
+- `harvested`: mature, so harvested and ended normally.
+- `failed`: the crop model ended the crop itself (for example *"Crop failed due to loss of leaf area"* after frost). Yield is 0 and the rotation continues the same day.
+- `stalled`: `Phenology.Stage` did not advance for `stall_days` consecutive days.
+- `max_days`: the crop stayed in the field for more than `max_crop_days` days.
+
+Every reason other than `harvested` sets `ForcedEnd = 1`. `crop_summary_*.csv` gains an `EndReason` column. Yields and biomass in `result.json` are means over all ends of a crop, failures included.
+
+### Exit codes (v0.09.08)
+
+- `0`: simulation succeeded.
+- `2`: the APSIM simulation failed. `result.json` has `success = false` and the `error` text.
+- `3`: invalid request or unexpected error. A single `ERRORE: …` line is written to stderr; no `result.json` is written.
+
+Rejected with exit code 3: fertiliser triggers other than `Sowing`, `DaysAfterSowing`, `Date`, `Stage` and `DaysAfterPreviousHarvest` (case-insensitive); negative doses or days; unknown fertiliser types, residue types and stage names; and (since 0.09.10) a base cultivar that the APSIM resource of the crop does not define.
 
 CLI values take precedence over request fields. Fixed `parameter_overrides` are merged with calibrated values; calibrated values win for the same key.
 

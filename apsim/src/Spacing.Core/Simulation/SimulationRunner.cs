@@ -164,16 +164,31 @@ public class SimulationRunner
 
             result.RawReport = table;
 
-            foreach (var crop in unit.Rotation.Crops)
+            // v0.09.10: un valore per modello di coltura (colture ripetute e consociate incluse);
+            // le colture di copertura terminate (EndReason = terminated) e la chiusura di una
+            // poliennale (perennial_end, non è una raccolta) non entrano nelle medie.
+            bool hasEndReason = table.Columns.Contains("EndReason");
+            foreach (var crop in unit.Rotation.PlantNames().Select(n => new { CropName = n }))
             {
                 var yieldCol   = $"{crop.CropName}_GrainYield_kgha";
                 var biomassCol = $"{crop.CropName}_Biomass_kgha";
 
+                // v0.09.06: con la colonna HarvestedCrop si usano esattamente le righe di raccolta
+                // di questa coltura, incluse le rese nulle (fallimenti). Senza la colonna (output
+                // di versioni precedenti) resta il criterio storico v > 0.
+                bool hasHarvestedCrop = table.Columns.Contains("HarvestedCrop");
+                var cropRows = table.AsEnumerable()
+                    .Where(r => !hasHarvestedCrop ||
+                                string.Equals(r["HarvestedCrop"]?.ToString(), crop.CropName, StringComparison.OrdinalIgnoreCase))
+                    .Where(r => !hasEndReason || (r["EndReason"]?.ToString() is var er &&
+                                er != "terminated" && er != "perennial_end"))
+                    .ToList();
+
                 if (table.Columns.Contains(yieldCol))
                 {
-                    var yields = table.AsEnumerable()
+                    var yields = cropRows
                         .Select(r => SafeDouble(r, yieldCol))
-                        .Where(v => v > 0)
+                        .Where(v => hasHarvestedCrop || v > 0)
                         .ToList();
                     if (yields.Count > 0)
                     {
@@ -188,9 +203,9 @@ public class SimulationRunner
 
                 if (table.Columns.Contains(biomassCol))
                 {
-                    var bio = table.AsEnumerable()
+                    var bio = cropRows
                         .Select(r => SafeDouble(r, biomassCol))
-                        .Where(v => v > 0)
+                        .Where(v => hasHarvestedCrop || v > 0)
                         .ToList();
                     if (bio.Count > 0)
                         result.MeanAbovegroundBiomassKgHa[crop.CropName] = bio.Average();
@@ -263,14 +278,27 @@ public class SimulationRunner
         sb.AppendLine(string.Join(",", cols));
         foreach (DataRow row in table.Rows)
         {
+            // v0.09.06: formato indipendente dalle impostazioni regionali (date ISO, punto
+            // decimale). Prima date e numeri seguivano la cultura del sistema (es. 01/04/2022 e
+            // 3,5 su Windows italiano, 04/01/2022 e 3.5 su Windows inglese/Linux): le date
+            // erano ambigue per il parser R.
             var values = cols.Select(c =>
             {
-                var v = row[c]?.ToString() ?? "";
-                return v.Contains(',') ? $"\"{v}\"" : v;
+                var o = row[c];
+                var v = o switch
+                {
+                    null or DBNull => "",
+                    DateTime dt    => dt.TimeOfDay == TimeSpan.Zero
+                                        ? dt.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)
+                                        : dt.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture),
+                    IFormattable f => f.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+                    _              => o.ToString()
+                };
+                return v.Contains(',') || v.Contains('"') ? $"\"{v.Replace("\"", "\"\"")}\"" : v;
             });
             sb.AppendLine(string.Join(",", values));
         }
-        File.WriteAllText(path, sb.ToString(), Encoding.UTF8);
+        File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));   // v0.09.06: senza BOM
     }
 
     // -------------------------------------------------------------------------
@@ -309,9 +337,9 @@ public class SimulationRunner
 
             var sb = new StringBuilder();
             sb.AppendLine("Crop,SowDate,HarvestDate,Yield_kgha,DeltaSOC_kgCha," +
-                          "N2O_kgNha,CO2C_kgCha,LeachNO3_kgNha");
+                          "N2O_kgNha,CO2C_kgCha,LeachNO3_kgNha,EndReason");   // v0.09.08: EndReason
 
-            foreach (var crop in unit.Rotation.Crops)
+            foreach (var crop in unit.Rotation.PlantNames().Select(n => new { CropName = n }))   // v0.09.10
             {
                 var name      = crop.CropName;
                 var aliveCol  = $"{name}_IsAlive";
@@ -340,29 +368,47 @@ public class SimulationRunner
                     double deltaSOC = socEnd - socStart;
 
                     // Resa dall'harvest Report: cerca la riga con anno == harvestDate.Year
-                    double yield = 0;
+                    // v0.09.06: la riga di raccolta è quella con la stessa data (e, se presente,
+                    // HarvestedCrop == coltura). Prima si prendeva la prima riga dello stesso anno,
+                    // che con più raccolti nell'anno poteva appartenere a un'altra coltura.
+                    double yield = double.NaN;
+                    var reportedHarvestDate = harvestDate;
+                    var endReason = "";
                     if (harvest != null && harvest.Columns.Contains(yieldCol))
                     {
-                        var harvestYear = harvestDate.Year;
+                        bool hasCropCol = harvest.Columns.Contains("HarvestedCrop");
                         var harvestRow = harvest.AsEnumerable()
                             .FirstOrDefault(r =>
                             {
-                                try { return Convert.ToInt32(r["Year"]) == harvestYear; }
+                                try
+                                {
+                                    // la raccolta avviene a EndOfDay: nel DailyReport il giorno di raccolta
+                                    // risulta già IsAlive = 0, quindi si accetta anche il giorno dopo
+                                    var d = Convert.ToDateTime(r["Clock.Today"]).Date;
+                                    return (d == harvestDate.Date || d == harvestDate.Date.AddDays(1)) &&
+                                           (!hasCropCol || string.Equals(r["HarvestedCrop"]?.ToString(), name, StringComparison.OrdinalIgnoreCase));
+                                }
                                 catch { return false; }
                             });
                         if (harvestRow != null)
+                        {
                             yield = SafeDouble(harvestRow, yieldCol);
+                            reportedHarvestDate = Convert.ToDateTime(harvestRow["Clock.Today"]).Date;
+                            if (harvest.Columns.Contains("EndReason")) endReason = harvestRow["EndReason"]?.ToString() ?? "";
+                        }
                     }
+                    if (double.IsNaN(yield)) continue;   // stagione non conclusa da una raccolta (es. fine simulazione)
 
-                    sb.AppendLine(
-                        $"{name},{sowDate:yyyy-MM-dd},{harvestDate:yyyy-MM-dd}," +
+                    // v0.09.08: formattazione invariante (punto decimale) come negli altri CSV
+                    sb.AppendLine(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                        $"{name},{sowDate:yyyy-MM-dd},{reportedHarvestDate:yyyy-MM-dd}," +
                         $"{yield:F0},{deltaSOC:F1}," +
-                        $"{cumN2O:F4},{cumCO2:F1},{cumLeach:F3}");
+                        $"{cumN2O:F4},{cumCO2:F1},{cumLeach:F3},{endReason}"));
                 }
             }
 
             var csvPath = Path.Combine(_outputDir, $"crop_summary_{unit.Id.Replace("__", "_")}.csv");
-            File.WriteAllText(csvPath, sb.ToString(), Encoding.UTF8);
+            File.WriteAllText(csvPath, sb.ToString(), new UTF8Encoding(false));   // v0.09.06: senza BOM
             Console.Error.WriteLine($"[Runner] CSV crop summary: {csvPath}");
             result.CropSummaryCsvPath = csvPath;
         }
@@ -388,8 +434,10 @@ public class SimulationRunner
 
         foreach (DataRow row in daily.Rows)
         {
-            bool alive = row[aliveCol]?.ToString()
-                            .Equals("True", StringComparison.OrdinalIgnoreCase) ?? false;
+            // v0.09.06: il DataStore SQLite memorizza IsAlive come 1/0; il confronto con "True"
+            // falliva sempre e crop_summary restava vuoto.
+            var aliveText = row[aliveCol]?.ToString() ?? "";
+            bool alive = aliveText.Equals("True", StringComparison.OrdinalIgnoreCase) || aliveText == "1";
 
             // Parsing data: APSIM scrive ISO o formato locale — proviamo entrambi
             DateTime date = default;

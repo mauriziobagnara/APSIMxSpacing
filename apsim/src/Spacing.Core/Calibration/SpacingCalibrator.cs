@@ -268,7 +268,7 @@ public class SpacingCalibrator
             // Intestazione: colonne fisse + una riga per crop
             sb.AppendLine("Date,Year,DOY,CropName,IsAlive,Stage,LAI_sim,LAI_obs,Biomass_kgha,GrainWt_kgha");
 
-            foreach (var crop in unit.Rotation.Crops)
+            foreach (var crop in unit.Rotation.PlantNames().Select(n => new { CropName = n }))   // v0.09.10
             {
                 var name = crop.CropName;
 
