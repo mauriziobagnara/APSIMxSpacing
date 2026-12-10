@@ -40,6 +40,11 @@ public class SimulationRunner
 
         try
         {
+            // 0.09.10 (fix dicembre 2026): ogni run parte da un database dei risultati vuoto.
+            // Un .db (con -wal/-shm) rimasto da un run precedente, magari interrotto, poteva
+            // essere letto insieme ai risultati nuovi e raddoppiarne i valori.
+            RemoveOldDataStore(apsimxPath);
+
             var simulations = FileFormat
                 .ReadFromFile<Simulations>(
                     apsimxPath,
@@ -536,6 +541,33 @@ public class SimulationRunner
             Console.Error.WriteLine($"[Runner] Impossibile leggere _Messages: {ex.Message}");
         }
     }
+
+    /// <summary>
+    /// Cancella il database dei risultati (.db, .db-wal, .db-shm) rimasto da un run
+    /// precedente dello stesso scenario. Se un file non si può cancellare (per esempio
+    /// perché è aperto in un altro programma) il run si ferma con un errore chiaro,
+    /// invece di leggere risultati vecchi.
+    /// </summary>
+    private static void RemoveOldDataStore(string apsimxPath)
+    {
+        var dbPath = Path.ChangeExtension(apsimxPath, ".db");
+        foreach (var file in new[] { dbPath, dbPath + "-wal", dbPath + "-shm" })
+        {
+            if (!File.Exists(file)) continue;
+            try
+            {
+                File.Delete(file);
+                Console.Error.WriteLine($"[Runner] Rimosso il database dei risultati precedente: {file}");
+            }
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
+            {
+                throw new Exception(
+                    $"Impossibile cancellare il database dei risultati precedente '{file}' " +
+                    $"(è aperto in un altro programma?): {e.Message}", e);
+            }
+        }
+    }
+
 
     private static string FullMessage(Exception ex)
     {

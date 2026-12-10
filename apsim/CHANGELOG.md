@@ -4,6 +4,12 @@ Newest first. The current version is in `VERSION`. The interface used by rSpacin
 
 ## 0.09.10
 
+### Fix (December 2026): every run starts from an empty results database
+
+Before each run, `SimulationRunner` now deletes the scenario's results database left by an earlier run (`.db`, `.db-wal`, `.db-shm` next to the `.apsimx`). A leftover database, for example from an interrupted run, could be read together with the new results and double them: this happened once in the T05 integration test (180 kg N/ha of mineral fertiliser reported as 360). If an old file cannot be deleted, for example because it is open in another program, the run stops with a clear error instead of reading old results.
+
+**Build:** rebuild the solution; one file changed (`src/Spacing.Core/Simulation/SimulationRunner.cs`), no package, reference or framework change. Results of normal runs are unchanged.
+
 Rotation options: repeated crops, sowing rules and fixed sowing dates, scheduled irrigation, residue removal, cover crops, intercrops, perennials, configurable outputs. Tool2 still reads only the `Soil` section of a run specification.
 
 **Build:** rebuild the full solution in Visual Studio 2026 (`spacing.sln`). No package, reference or framework change, and no new file.
